@@ -1,0 +1,6 @@
+#!/usr/bin/env bun
+/** feishu-direct 可执行入口（支持通过软链接全局调用）。 */
+
+import { main } from "../src/cli.ts";
+
+await main();

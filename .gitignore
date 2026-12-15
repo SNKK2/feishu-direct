@@ -1,0 +1,15 @@
+.DS_Store
+node_modules/
+dist/
+build/
+.env
+.env.*
+.pi/
+__pycache__/
+*.pyc
+.pytest_cache/
+.venv/
+*.log
+*.tmp
+docs/*inventory*.json
+docs/*inventory*.md

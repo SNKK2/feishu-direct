@@ -1,0 +1,44 @@
+{
+  "name": "feishu-direct",
+  "version": "1.3.0",
+  "description": "免 AppID 直连飞书 CLI：复用本机浏览器已登录会话，纯 HTTP 云文档块级读写与多维表格 CRUD（TypeScript + Bun，零外部运行时依赖，可编译单文件二进制）",
+  "license": "MIT",
+  "homepage": "https://github.com/SNKK2/feishu-direct#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/SNKK2/feishu-direct.git"
+  },
+  "bugs": {
+    "url": "https://github.com/SNKK2/feishu-direct/issues"
+  },
+  "type": "module",
+  "bin": {
+    "feishu": "./bin/feishu"
+  },
+  "scripts": {
+    "start": "bun ./bin/feishu",
+    "build": "bun build --compile ./src/cli.ts --outfile ./dist/feishu",
+    "install:local": "mkdir -p ~/.local/bin && chmod +x ./bin/feishu && ln -sf \"$(pwd)/bin/feishu\" ~/.local/bin/feishu",
+    "install:bin": "bun run build && mkdir -p ~/.local/bin && cp ./dist/feishu ~/.local/bin/feishu && chmod +x ~/.local/bin/feishu",
+    "test": "bun test",
+    "typecheck": "bunx tsc --noEmit",
+    "check": "bun run typecheck && bun test"
+  },
+  "devDependencies": {
+    "@types/bun": "latest",
+    "typescript": "^5.8.2"
+  },
+  "keywords": [
+    "feishu",
+    "lark",
+    "larkoffice",
+    "bitable",
+    "docx",
+    "cli",
+    "bun",
+    "cdp",
+    "ai-agent",
+    "no-appid",
+    "cookie"
+  ]
+}
