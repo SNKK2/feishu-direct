@@ -5,6 +5,7 @@ import * as path from "node:path";
 import { CdpClient } from "../src/cdp_client.ts";
 import {
   candidateChromeBinaries,
+  extractFeishuCookiesFromCdp,
   findChromeBinary,
   hasIsolatedProfile,
   inferTenantHostFromCookieMap,
@@ -265,5 +266,53 @@ describe("CDP Daemon 与 CdpClient 端到端链路", () => {
         "acme.feishu.cn|session": "abc",
       }),
     ).toBe("acme.feishu.cn");
+  });
+
+  test("回归修复：extractFeishuCookiesFromCdp 严格按目标根域隔离 .larkoffice.com 与 .feishu.cn Cookie", async () => {
+    const fakeCdp = {
+      detectFeishuHost: async () => "demo.feishu.cn",
+      send: async (method: string) => {
+        if (method === "Storage.getCookies") {
+          return {
+            result: {
+              cookies: [
+                { domain: ".larkoffice.com", name: "session", value: "lark_intl_session_123456" },
+                { domain: ".larkoffice.com", name: "_csrf_token", value: "lark_csrf" },
+                { domain: ".feishu.cn", name: "session", value: "feishu_cn_session_987654" },
+                { domain: ".feishu.cn", name: "_csrf_token", value: "feishu_csrf" },
+                { domain: "demo.feishu.cn", name: "sub_only", value: "sub_val" },
+              ],
+            },
+          };
+        }
+        return { result: { targetInfos: [{ type: "page", url: "https://demo.feishu.cn/drive/me/" }] } };
+      },
+    } as unknown as CdpClient;
+
+    const extracted = await extractFeishuCookiesFromCdp(fakeCdp, "demo.feishu.cn");
+    expect(extracted.host).toBe("demo.feishu.cn");
+    expect(extracted.hasSession).toBe(true);
+    expect(extracted.cookies.session).toBe("feishu_cn_session_987654");
+    expect(extracted.cookies._csrf_token).toBe("feishu_csrf");
+    expect(extracted.cookies.sub_only).toBe("sub_val");
+
+    // 仅存在 larkoffice.com session 时，对 feishu.cn 不应误判已登录
+    const larkOnlyCdp = {
+      detectFeishuHost: async () => "demo.feishu.cn",
+      send: async (method: string) =>
+        method === "Storage.getCookies"
+          ? {
+              result: {
+                cookies: [
+                  { domain: ".larkoffice.com", name: "session", value: "lark_only_session_123" },
+                  { domain: ".feishu.cn", name: "_csrf_token", value: "feishu_csrf" },
+                ],
+              },
+            }
+          : { result: { targetInfos: [] } },
+    } as unknown as CdpClient;
+    const mismatch = await extractFeishuCookiesFromCdp(larkOnlyCdp, "demo.feishu.cn");
+    expect(mismatch.hasSession).toBe(false);
+    expect(mismatch.cookies.session).toBeUndefined();
   });
 });

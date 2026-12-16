@@ -62,6 +62,32 @@ describe("CookieJar 与缓存管理", () => {
     expect(jar.getCsrfToken("demo.feishu.cn")).toBe("new_csrf_999");
   });
 
+  test("回归修复：显式同根域 Cookie 始终优先于脏无前缀裸键，杜绝 larkoffice.com 与 feishu.cn 互串", () => {
+    // 模拟历史脏缓存：裸键 session 来自国际版 .larkoffice.com，但 feishu.cn|session 合法存在
+    const jar = new CookieJar(
+      {
+        session: "wrong_lark_bare_session",
+        "larkoffice.com|session": "wrong_lark_session",
+        "feishu.cn|session": "valid_feishu_root_session",
+        "feishu.cn|_csrf_token": "valid_feishu_csrf",
+        _csrf_token: "wrong_lark_csrf",
+        bare_only_flag: "fallback_ok",
+      },
+      "demo.feishu.cn",
+    );
+
+    const header = jar.buildCookieHeader("https://demo.feishu.cn/space/api/user/");
+    expect(header).toContain("session=valid_feishu_root_session");
+    expect(header).not.toContain("wrong_lark");
+    expect(header).toContain("bare_only_flag=fallback_ok");
+    expect(jar.getCsrfToken("demo.feishu.cn")).toBe("valid_feishu_csrf");
+
+    // 验证 Set-Cookie 轮转更新 feishu.cn|session 后生效，不被旧裸键压制
+    jar.absorbSetCookies(["session=rotated_feishu_session; Domain=.feishu.cn; Path=/"], "demo.feishu.cn");
+    const header2 = jar.buildCookieHeader("https://demo.feishu.cn/space/api/user/");
+    expect(header2).toContain("session=rotated_feishu_session");
+  });
+
   test("Cookie 缓存以 0o600 原子写入且按 host 隔离", () => {
     const dir = makeTempDir();
     const cacheFile = path.join(dir, "cookies.json");

@@ -185,7 +185,7 @@ export async function fetchCookiesFromChrome(opts: {
       }
     }
     const finalHost =
-      resolvedHost && resolvedHost !== "feishu.cn"
+      resolvedHost && resolvedHost !== "feishu.cn" && resolvedHost !== "larkoffice.com"
         ? resolvedHost
         : inferTenantHostFromCookies(out) || resolvedHost;
     // 仅将与 finalHost 同根域的 Cookie 写入无前缀兼容键，避免 .larkoffice.com 与 .feishu.cn 互串覆盖
@@ -193,7 +193,6 @@ export async function fetchCookiesFromChrome(opts: {
       ? "larkoffice.com"
       : "feishu.cn";
     const hostLower = finalHost.toLowerCase();
-    // 优先写入精确匹配 finalHost 的子域 Cookie，再补充同根域 Cookie
     for (const c of list) {
       const dom = (c.domain ?? "").replace(/^\./, "").toLowerCase();
       if (dom === hostLower) {
@@ -239,10 +238,11 @@ export class CookieJar {
     for (const [k, value] of this.entries) {
       const sep = k.indexOf("|");
       if (sep === -1) {
+        // 无前缀裸键仅作为最低兜底（specificity=0），确保显式子域/根域键（如 feishu.cn|session）始终优先，
+        // 避免历史残留裸键覆盖真实域 Cookie 或阻断 Set-Cookie 轮转更新
         if (hostname === this.defaultHost.toLowerCase()) {
-          const prev = matched.get(k);
-          if (!prev || prev.specificity < this.defaultHost.length) {
-            matched.set(k, { value, specificity: this.defaultHost.length });
+          if (!matched.has(k)) {
+            matched.set(k, { value, specificity: 0 });
           }
         }
         continue;

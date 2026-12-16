@@ -310,17 +310,10 @@ export async function extractFeishuCookiesFromCdp(
   }>;
 
   const cookies: Record<string, string> = {};
-  let hasSessionCookie = false;
   for (const c of list) {
     const dom = (c.domain ?? "").replace(/^\./, "");
     if (dom.endsWith("feishu.cn") || dom.endsWith("larkoffice.com")) {
       cookies[`${dom}|${c.name}`] = c.value;
-      if (
-        (c.name === "session" || c.name === "sl_session" || c.name === "session_list") &&
-        c.value.length > 8
-      ) {
-        hasSessionCookie = true;
-      }
     }
   }
   const inferredHost = inferTenantHostFromCookieMap(cookies);
@@ -329,17 +322,28 @@ export async function extractFeishuCookiesFromCdp(
       ? resolvedHost
       : inferredHost || resolvedHost;
 
+  // 仅将与 finalHost 同根域的 Cookie 写入无前缀兼容键，避免 .larkoffice.com 与 .feishu.cn 互串
+  const hostLower = finalHost.toLowerCase();
+  const targetRoot = hostLower.endsWith("larkoffice.com") ? "larkoffice.com" : "feishu.cn";
+  let hasSessionCookie = false;
   for (const c of list) {
-    const dom = c.domain ?? "";
+    const dom = (c.domain ?? "").replace(/^\./, "").toLowerCase();
+    const sameRoot = dom === targetRoot || dom.endsWith(`.${targetRoot}`);
     if (
-      dom === ".feishu.cn" ||
-      dom === ".larkoffice.com" ||
-      dom === finalHost ||
-      dom === `.${finalHost}`
+      sameRoot &&
+      (c.name === "session" || c.name === "sl_session" || c.name === "session_list") &&
+      c.value.length > 8
     ) {
-      if (!(c.name in cookies)) {
-        cookies[c.name] = c.value;
-      }
+      hasSessionCookie = true;
+    }
+    if (dom === hostLower) {
+      cookies[c.name] = c.value;
+    }
+  }
+  for (const c of list) {
+    const dom = (c.domain ?? "").replace(/^\./, "").toLowerCase();
+    if (dom === targetRoot && !(c.name in cookies)) {
+      cookies[c.name] = c.value;
     }
   }
 
