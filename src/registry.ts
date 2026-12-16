@@ -73,24 +73,42 @@ export const DOMAINS: DomainSpec[] = [
 ];
 
 export const COMMANDS: Record<string, CommandSpec> = {
-  init: {
-    usage: "feishu init [--timeout 45] [--host <tenant.feishu.cn>] [--skip-daemon]",
-    about: "新用户一键初始化：自动检测 Chrome/Edge/Brave 远程调试、拉起保活 daemon、验证飞书登录态与租户域名",
-    aliases: ["login", "setup"],
+  login: {
+    usage: "feishu login [--timeout 180] [--host <tenant.feishu.cn>] [--refresh] [--logout]",
+    about:
+      "一劳永逸免弹窗登录（推荐）：使用独立隔离 Chrome Profile 扫码登录一次，此后全走纯 HTTP 自动续期，无头续签/截图永久零弹窗",
     args: [],
     flags: [
-      { name: "timeout", type: "number", default: 45, desc: "等待浏览器点击「允许远程调试」超时秒数" },
-      { name: "skip-daemon", type: "boolean", default: false, desc: "跳过重启/拉起 daemon，仅检查并验证登录态" },
+      { name: "timeout", type: "number", default: 180, desc: "等待扫码登录超时秒数（默认 180）" },
+      { name: "refresh", type: "boolean", default: false, desc: "以无头模式静默刷新隔离 Profile 的最新 Cookie（不弹窗口）" },
+      { name: "logout", type: "boolean", default: false, desc: "退出登录并清理本地 Cookie 缓存与隔离 Chrome Profile" },
+    ],
+    examples: [
+      "feishu login",
+      "feishu login --refresh",
+      "feishu login --logout",
+    ],
+  },
+  init: {
+    usage: "feishu init [--attach] [--timeout 45] [--host <tenant.feishu.cn>] [--skip-daemon]",
+    about:
+      "一键初始化：默认复用本地会话或打开零弹窗隔离登录（推荐）；传 --attach 可切换为附着主 Chrome 远程调试 + daemon 模式",
+    aliases: ["setup"],
+    args: [],
+    flags: [
+      { name: "attach", type: "boolean", default: false, desc: "附着主 Chrome 的 chrome://inspect/#remote-debugging 模式（兼容旧用法）" },
+      { name: "timeout", type: "number", default: 45, desc: "等待浏览器确认或扫码超时秒数" },
+      { name: "skip-daemon", type: "boolean", default: false, desc: "在 --attach 模式下跳过重启/拉起 daemon，仅验证登录态" },
     ],
     examples: [
       "feishu init",
+      "feishu init --attach",
       "feishu init --host your-tenant.feishu.cn",
-      "feishu login",
     ],
   },
   status: {
     usage: "feishu status",
-    about: "体检本机 Chrome/Edge/Brave 远程调试、保活 daemon 状态、Cookie 缓存与运行环境",
+    about: "体检独立隔离 Profile、Cookie 缓存、主浏览器远程调试、保活 daemon 与运行环境",
     args: [],
     flags: [],
     examples: ["feishu status"],
@@ -765,7 +783,7 @@ export function resolveCommandKey(rawKey: string): string | null {
 }
 
 /** 合法的域名称列表。 */
-export const VALID_DOMAINS = new Set([...DOMAINS.map((d) => d.domain), "bitable", "init", "status"]);
+export const VALID_DOMAINS = new Set([...DOMAINS.map((d) => d.domain), "bitable", "login", "init", "status"]);
 
 /** 生成离线 help JSON（整体或单域）。 */
 export function buildHelp(domain = ""): Record<string, unknown> {
@@ -792,12 +810,12 @@ export function buildHelp(domain = ""): Record<string, unknown> {
     version: VERSION,
     usage: "feishu <cmd> [args] [flags]",
     principle:
-      "直接复用本机 Chrome/Edge/Brave 飞书登录态（零开放平台 AppID 审批）；新用户只需运行一次 feishu init 并在浏览器点一次「允许」，后续全命令零弹窗、全 JSON 契约。",
-    topLevel: "init | status | help | describe",
+      "免开放平台 AppID 审批，纯 HTTP 读写飞书云文档与多维表格；运行一次 feishu login 在独立隔离 Chrome Profile 扫码登录后，此后纯 HTTP 自动续期 + 无头截图永久零弹窗。",
+    topLevel: "login | init | status | help | describe",
     globalFlags: GLOBAL_FLAGS.map((f) =>
       f.type === "boolean" ? `--${f.name}` : `--${f.name} <val>`,
     ),
     domains: DOMAINS,
-    next: "新用户首次使用请运行 feishu init；feishu describe <cmd> 查看精确参数 Schema",
+    next: "首次使用请运行 feishu login（扫码一次永久零弹窗）；feishu describe <cmd> 查看精确参数 Schema",
   };
 }

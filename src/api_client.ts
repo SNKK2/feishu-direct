@@ -11,6 +11,7 @@ import { createHash, randomBytes, randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { withCdp } from "./cdp_client.ts";
+import { hasIsolatedProfile, refreshCookiesFromIsolatedProfile } from "./chrome_profile.ts";
 import {
   adler32,
   csAppend,
@@ -183,23 +184,28 @@ export async function fetchCookiesFromChrome(opts: {
         out[`${dom}|${c.name}`] = c.value;
       }
     }
-    for (const c of list) {
-      const dom = c.domain ?? "";
-      if (
-        dom === ".feishu.cn" ||
-        dom === ".larkoffice.com" ||
-        dom === resolvedHost ||
-        dom === `.${resolvedHost}`
-      ) {
-        if (!(c.name in out)) {
-          out[c.name] = c.value;
-        }
-      }
-    }
     const finalHost =
       resolvedHost && resolvedHost !== "feishu.cn"
         ? resolvedHost
         : inferTenantHostFromCookies(out) || resolvedHost;
+    // 仅将与 finalHost 同根域的 Cookie 写入无前缀兼容键，避免 .larkoffice.com 与 .feishu.cn 互串覆盖
+    const targetRoot = finalHost.toLowerCase().endsWith("larkoffice.com")
+      ? "larkoffice.com"
+      : "feishu.cn";
+    const hostLower = finalHost.toLowerCase();
+    // 优先写入精确匹配 finalHost 的子域 Cookie，再补充同根域 Cookie
+    for (const c of list) {
+      const dom = (c.domain ?? "").replace(/^\./, "").toLowerCase();
+      if (dom === hostLower) {
+        out[c.name] = c.value;
+      }
+    }
+    for (const c of list) {
+      const dom = (c.domain ?? "").replace(/^\./, "").toLowerCase();
+      if (dom === targetRoot && !(c.name in out)) {
+        out[c.name] = c.value;
+      }
+    }
     return { cookies: out, host: finalHost };
   });
 }
@@ -218,10 +224,9 @@ export class CookieJar {
     const host = normalizeHost(targetHost);
     const exact = this.entries.get(`${host}|_csrf_token`);
     if (exact) return exact;
-    const rootFeishu = this.entries.get("feishu.cn|_csrf_token");
-    if (rootFeishu) return rootFeishu;
-    const rootLark = this.entries.get("larkoffice.com|_csrf_token");
-    if (rootLark) return rootLark;
+    const rootDom = host.toLowerCase().endsWith("larkoffice.com") ? "larkoffice.com" : "feishu.cn";
+    const sameRoot = this.entries.get(`${rootDom}|_csrf_token`);
+    if (sameRoot) return sameRoot;
     return this.entries.get("_csrf_token") ?? "";
   }
 
@@ -466,10 +471,12 @@ export class FeishuAPI {
       return new FeishuAPI(host, loaded.cookies, opts);
     }
 
-    const cached = loadCookieCache(requestedHost, cachePath);
+    // 1. 本地持久缓存优先：只要磁盘已有有效格式 Cookie 与租户域名，直接走纯 HTTP（不再满 30 分钟强连 Chrome 弹窗）
+    //    遇 CSRF 轮转或会话过期时，由请求层先走纯 HTTP 自动续签，再按需无头刷新隔离 Profile
+    const cached = loadCookieCache(requestedHost, cachePath, { allowExpired: true });
     if (cached) {
-      let host = requestedHost || normalizeHost(cached.host || "");
-      // 兼容旧版未记录 host 的缓存：优先从 Chrome 当前活跃飞书标签页精确探测租户，不瞎猜 Cookie 里的其他域名
+      let host =
+        requestedHost || normalizeHost(cached.host || "") || inferTenantHostFromCookies(cached.cookies);
       if (!host || host === "feishu.cn") {
         try {
           host = await withCdp({ direct: Boolean(opts.direct) }, (cdp) => cdp.detectFeishuHost(""));
@@ -485,40 +492,95 @@ export class FeishuAPI {
       }
     }
 
-    let fresh: { cookies: Record<string, string>; host: string };
-    try {
-      fresh = await fetchCookiesFromChrome({ host: requestedHost, direct: opts.direct });
-    } catch (cdpErr) {
-      // 当本地缓存超过 30 分钟 TTL 且 Chrome CDP 暂时断开时，尝试复用磁盘旧 Cookie（若服务端仍认可则无需重弹授权）
-      const stale = loadCookieCache(requestedHost, cachePath, { allowExpired: true });
-      const staleHost =
-        requestedHost ||
-        normalizeHost(stale?.host || "") ||
-        (stale ? inferTenantHostFromCookies(stale.cookies) : "");
-      if (stale && staleHost && staleHost !== "feishu.cn") {
-        return new FeishuAPI(staleHost, stale.cookies, opts);
+    // 2. 磁盘无可用缓存时：优先从已登录的隔离 Profile 无头零弹窗取 Cookie，其次回退主浏览器 CDP
+    let fresh: { cookies: Record<string, string>; host: string } | null = null;
+    if (!opts.direct && hasIsolatedProfile()) {
+      try {
+        fresh = await refreshCookiesFromIsolatedProfile({ host: requestedHost });
+      } catch {
+        fresh = null;
       }
-      throw cdpErr;
+    }
+    if (!fresh) {
+      try {
+        fresh = await fetchCookiesFromChrome({ host: requestedHost, direct: opts.direct });
+      } catch (cdpErr) {
+        throw new CliError(
+          `尚未找到本地飞书登录态：${cdpErr instanceof Error ? cdpErr.message : String(cdpErr)}`,
+          {
+            errType: "auth",
+            subtype: "not_logged_in",
+            hint: "推荐运行 feishu login 扫码登录一次（独立隔离 Profile，此后永久免弹窗）；或使用主浏览器调试后运行 feishu init --attach",
+            nextCommand: "feishu login",
+          },
+        );
+      }
     }
     if (!fresh.cookies._csrf_token) {
-      throw new CliError("未从 Chrome 取到飞书登录态，请确认浏览器已登录飞书并开启远程调试", {
+      throw new CliError("未获取到有效飞书登录态，请运行 feishu login 扫码登录", {
         errType: "auth",
         subtype: "cookie_missing",
-        nextCommand: "feishu status",
+        nextCommand: "feishu login",
       });
     }
     const finalHost = requestedHost || normalizeHost(fresh.host);
     if (!finalHost || finalHost === "feishu.cn") {
       throw new CliError(
-        "未探测到具体飞书租户域名，请在 Chrome 打开任意飞书文档页或通过 --host / FEISHU_HOST 指定",
-        { errType: "auth", subtype: "host_unknown" },
+        "未探测到具体飞书租户域名，请运行 feishu login 登录或通过 --host / FEISHU_HOST 指定",
+        { errType: "auth", subtype: "host_unknown", nextCommand: "feishu login" },
       );
     }
     saveCookieCache(fresh.cookies, finalHost, cachePath);
     return new FeishuAPI(finalHost, fresh.cookies, opts);
   }
 
-  /** 强制刷新 Cookie（用于 401/403 或 CSRF 轮转失效后的自动重取）。 */
+  /**
+   * 纯 HTTP 静默刷新 CSRF Token（POST /accounts/csrf + 兜底 GET /drive/me/ 吸收 Set-Cookie），
+   * 不启动任何浏览器、零弹窗；仅当确实拿到新 `_csrf_token` 时返回 true。
+   */
+  async refreshCsrfHttpOnly(): Promise<boolean> {
+    if (this.staticCookieMode) return false;
+    const beforeCsrf = this.jar.getCsrfToken(this.host);
+    const probes: Array<{ method: "POST" | "GET"; url: string }> = [
+      { method: "POST", url: `https://${this.host}/accounts/csrf` },
+      { method: "GET", url: `https://${this.host}/drive/me/` },
+    ];
+
+    let changed = false;
+    for (const p of probes) {
+      try {
+        const resp = await this.fetchImpl(p.url, {
+          method: p.method,
+          headers: this.buildHeaders(p.url, `https://${this.host}/drive/me/`, null),
+          redirect: "manual",
+        });
+        const setCookies =
+          typeof resp.headers.getSetCookie === "function" ? resp.headers.getSetCookie() : [];
+        if (setCookies.length > 0) {
+          if (this.jar.absorbSetCookies(setCookies, this.host)) {
+            changed = true;
+          }
+        }
+        if (this.jar.getCsrfToken(this.host) && this.jar.getCsrfToken(this.host) !== beforeCsrf) {
+          break;
+        }
+      } catch {
+        // 单个探针失败继续尝试下一个
+      }
+    }
+
+    if (changed && !this.cookieLoader) {
+      try {
+        saveCookieCache(this.jar.toRecord(), this.host, this.cachePath);
+      } catch {
+        // 忽略写缓存失败
+      }
+    }
+    const afterCsrf = this.jar.getCsrfToken(this.host);
+    return Boolean(afterCsrf && afterCsrf !== beforeCsrf);
+  }
+
+  /** 强制刷新 Cookie（优先隔离 Profile 无头零弹窗续签，其次回退主浏览器 CDP）。 */
   async refreshCookies(): Promise<void> {
     if (this.staticCookieMode) {
       throw new CliError("当前使用静态 Cookie 文件模式，无法自动刷新登录态", {
@@ -526,14 +588,37 @@ export class FeishuAPI {
         subtype: "auth_expired",
       });
     }
-    const fresh = this.cookieLoader
-      ? await this.cookieLoader(true)
-      : await fetchCookiesFromChrome({ host: this.host, direct: this.direct });
+
+    let fresh: { cookies: Record<string, string>; host: string } | null = null;
+    if (this.cookieLoader) {
+      fresh = await this.cookieLoader(true);
+    } else {
+      if (!this.direct && hasIsolatedProfile()) {
+        try {
+          fresh = await refreshCookiesFromIsolatedProfile({ host: this.host });
+        } catch {
+          fresh = null;
+        }
+      }
+      if (!fresh) {
+        try {
+          fresh = await fetchCookiesFromChrome({ host: this.host, direct: this.direct });
+        } catch {
+          throw new CliError("飞书登录态已过期，且无法自动刷新 Cookie", {
+            errType: "auth",
+            subtype: "session_expired",
+            hint: "请运行 feishu login 扫码重新登录（独立隔离 Profile，后续永久免弹窗）",
+            nextCommand: "feishu login",
+          });
+        }
+      }
+    }
+
     if (!fresh.cookies._csrf_token) {
-      throw new CliError("刷新飞书登录态失败，请确认 Chrome 已登录飞书", {
+      throw new CliError("刷新飞书登录态失败，请运行 feishu login 重新登录", {
         errType: "auth",
         subtype: "cookie_missing",
-        nextCommand: "feishu daemon status",
+        nextCommand: "feishu login",
       });
     }
     this.jar = new CookieJar(fresh.cookies, this.host);
@@ -574,9 +659,16 @@ export class FeishuAPI {
   private isAuthOrCsrfFailure(status: number, json: ApiResponse): boolean {
     if (status === 401 || status === 403) return true;
     const code = Number(json.code);
-    if (code === 401 || code === 403 || code === 99991663 || code === 99991668) return true;
+    if (code === 5 || code === 401 || code === 403 || code === 99991663 || code === 99991668) {
+      return true;
+    }
     const msg = String(json.msg ?? "").toLowerCase();
-    return msg.includes("csrf") || msg.includes("unauthorized") || msg.includes("not login");
+    return (
+      msg.includes("csrf") ||
+      msg.includes("unauthorized") ||
+      msg.includes("not login") ||
+      msg.includes("log in again")
+    );
   }
 
   private async request(
@@ -671,8 +763,14 @@ export class FeishuAPI {
 
     let { status, payload } = await doFetch();
     if (allowRetry && this.isAuthOrCsrfFailure(status, payload)) {
-      await this.refreshCookies();
-      ({ status, payload } = await doFetch());
+      // 生产模式下先尝试纯 HTTP 静默刷新 CSRF（零浏览器、零弹窗）；若仍失败再走浏览器级刷新
+      if (!this.cookieLoader && (await this.refreshCsrfHttpOnly())) {
+        ({ status, payload } = await doFetch());
+      }
+      if (this.isAuthOrCsrfFailure(status, payload)) {
+        await this.refreshCookies();
+        ({ status, payload } = await doFetch());
+      }
     }
     return payload;
   }

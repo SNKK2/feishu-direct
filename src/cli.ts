@@ -3,8 +3,15 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { coercePropValue, parseArgv } from "./args.ts";
-import { COOKIE_CACHE, FeishuAPI, loadCookieCache } from "./api_client.ts";
+import { COOKIE_CACHE, FeishuAPI, loadCookieCache, saveCookieCache } from "./api_client.ts";
 import { parseToken } from "./changeset.ts";
+import {
+  PROFILE_DIR,
+  findChromeBinary,
+  hasIsolatedProfile,
+  loginWithIsolatedProfile,
+  refreshCookiesFromIsolatedProfile,
+} from "./chrome_profile.ts";
 import {
   detectChromeDebug,
   pingDaemon,
@@ -46,55 +53,174 @@ function writeTextFile(filePath: string, content: string): string {
 async function cmdStatus(): Promise<Record<string, unknown>> {
   const detected = detectChromeDebug();
   const chromePortOk = Boolean(detected);
+  const chromeBin = findChromeBinary();
+  const isolatedReady = hasIsolatedProfile();
   const dSt = await pingDaemon();
   const cookieExists = fs.existsSync(COOKIE_CACHE);
-  const validCache = loadCookieCache("");
-  const staleCache = validCache ? null : loadCookieCache("", COOKIE_CACHE, { allowExpired: true });
+  const freshCache = loadCookieCache("");
+  const reusableCache = freshCache ?? loadCookieCache("", COOKIE_CACHE, { allowExpired: true });
 
-  let nextCmd =
-    dSt.running && dSt.alive ? "feishu api whoami" : "feishu init";
-  if (!chromePortOk) {
-    nextCmd = "请在 Chrome/Edge/Brave 打开 chrome://inspect/#remote-debugging 启用远程调试，然后运行 feishu init";
+  let authMode: "isolated_profile" | "cached_cookie" | "chrome_attach" | "not_initialized" =
+    "not_initialized";
+  if (isolatedReady) {
+    authMode = "isolated_profile";
+  } else if (reusableCache) {
+    authMode = "cached_cookie";
+  } else if (chromePortOk && dSt.running && dSt.alive) {
+    authMode = "chrome_attach";
+  }
+
+  let nextCmd = "feishu api whoami";
+  if (authMode === "not_initialized") {
+    nextCmd = "feishu login";
+  } else if (!reusableCache && !isolatedReady && (!dSt.running || !dSt.alive)) {
+    nextCmd = "feishu login";
   }
 
   return {
     version: VERSION,
     runtime: `bun ${Bun.version}`,
     platform: process.platform,
+    auth_mode: authMode,
+    isolated_profile: {
+      initialized: isolatedReady,
+      dir: PROFILE_DIR,
+      chrome_browser: chromeBin?.browser ?? "",
+      chrome_binary: chromeBin?.path ?? "",
+    },
+    cookie_cache: {
+      exists: cookieExists,
+      valid: Boolean(freshCache),
+      reusable: Boolean(reusableCache),
+      host: reusableCache?.host ?? "",
+    },
     chrome_remote_debugging: chromePortOk,
     chrome_browser: detected?.browser ?? "",
     chrome_port_file: detected?.path ?? "",
     chrome_ws: detected?.wsUrl ?? "",
     daemon: dSt,
-    cookie_cache: {
-      exists: cookieExists,
-      valid: Boolean(validCache),
-      stale_reusable: Boolean(staleCache),
-      host: validCache?.host ?? staleCache?.host ?? "",
-    },
     next_command: nextCmd,
+  };
+}
+
+async function cmdLogin(opts: {
+  host: string;
+  timeout: number;
+  refresh: boolean;
+  logout: boolean;
+}): Promise<Record<string, unknown>> {
+  if (opts.logout) {
+    let removedCookie = false;
+    let removedProfile = false;
+    if (fs.existsSync(COOKIE_CACHE)) {
+      fs.unlinkSync(COOKIE_CACHE);
+      removedCookie = true;
+    }
+    if (fs.existsSync(PROFILE_DIR)) {
+      fs.rmSync(PROFILE_DIR, { recursive: true, force: true });
+      removedProfile = true;
+    }
+    return {
+      logged_out: true,
+      removed_cookie_cache: removedCookie,
+      removed_isolated_profile: removedProfile,
+      next_command: "feishu login",
+    };
+  }
+
+  const res = opts.refresh
+    ? await refreshCookiesFromIsolatedProfile({ host: opts.host })
+    : await loginWithIsolatedProfile({
+        host: opts.host,
+        timeoutSec: opts.timeout,
+        onStatus: (msg) => {
+          if (process.stderr.isTTY) {
+            process.stderr.write(`${msg}\n`);
+          }
+        },
+      });
+
+  saveCookieCache(res.cookies, res.host, COOKIE_CACHE);
+  const api = new FeishuAPI(res.host, res.cookies);
+  const user = await api.whoami(true);
+
+  return {
+    ready: true,
+    mode: opts.refresh ? "isolated_profile_refresh" : "isolated_profile",
+    browser: res.browser,
+    host: res.host,
+    user: {
+      id: user.id,
+      name: user.cn_name ?? user.name ?? "",
+      tenant_id: user.tenant_id ?? "",
+    },
+    profile_dir: PROFILE_DIR,
+    cookie_cache: COOKIE_CACHE,
+    note: "登录态已保存；此后所有读写走纯 HTTP 自动续期，无需开启主 Chrome 远程调试或点击允许弹窗。",
+    next_commands: ["feishu base list --raw", "feishu api whoami", "feishu help"],
   };
 }
 
 async function cmdInit(opts: {
   host: string;
   direct: boolean;
+  attach: boolean;
   timeout: number;
   skipDaemon: boolean;
 }): Promise<Record<string, unknown>> {
+  // 1. 若用户未指定 --attach，默认走免弹窗路线：先验现有 Cookie → 再试无头隔离 Profile → 最后打开隔离登录窗口
+  if (!opts.attach && !opts.skipDaemon) {
+    const existing = loadCookieCache(opts.host, COOKIE_CACHE, { allowExpired: true });
+    if (existing && existing.host && existing.host !== "feishu.cn") {
+      try {
+        const api = new FeishuAPI(opts.host || existing.host, existing.cookies);
+        const user = await api.whoami(true);
+        return {
+          ready: true,
+          mode: hasIsolatedProfile() ? "isolated_profile" : "cached_cookie",
+          version: VERSION,
+          host: api.host,
+          user: {
+            id: user.id,
+            name: user.cn_name ?? user.name ?? "",
+            tenant_id: user.tenant_id ?? "",
+          },
+          cookie_cache: COOKIE_CACHE,
+          next_commands: ["feishu base list --raw", "feishu api tree", "feishu help"],
+        };
+      } catch {
+        // 缓存已失效，继续走隔离 Profile 无头续签或扫码登录
+      }
+    }
+
+    if (hasIsolatedProfile()) {
+      try {
+        return await cmdLogin({ host: opts.host, timeout: opts.timeout, refresh: true, logout: false });
+      } catch {
+        // 隔离 Profile 会话也过期，拉起窗口重新扫码
+      }
+    }
+
+    return cmdLogin({
+      host: opts.host,
+      timeout: Math.max(opts.timeout, 120),
+      refresh: false,
+      logout: false,
+    });
+  }
+
+  // 2. --attach / --skip-daemon 模式：兼容附着主 Chrome（chrome://inspect/#remote-debugging）
   const detected = detectChromeDebug();
   if (!detected && !opts.skipDaemon) {
     throw new CliError(
-      "未检测到已开启远程调试的浏览器（Chrome / Edge / Brave / Arc）。",
+      "未检测到已开启远程调试的主浏览器（Chrome / Edge / Brave / Arc）。",
       {
         errType: "cdp",
         subtype: "remote_debugging_disabled",
         hint:
-          "请按以下 3 步开启：\n" +
-          "  1. 打开浏览器访问 chrome://inspect/#remote-debugging 并勾选启用远程调试\n" +
-          "  2. 在浏览器中登录飞书，并打开任意飞书云文档或多维表格页面\n" +
-          "  3. 重新运行 feishu init（若使用自定义用户目录，可设置 FEISHU_CHROME_PORT_FILE）",
-        nextCommand: "feishu init",
+          "推荐直接运行 feishu login（独立隔离 Profile，无需开启主浏览器远程调试，永久零弹窗）。\n" +
+          "若确需附着主浏览器，请打开 chrome://inspect/#remote-debugging 勾选启用后再执行 feishu init --attach",
+        nextCommand: "feishu login",
       },
     );
   }
@@ -111,8 +237,8 @@ async function cmdInit(opts: {
     if (!started.ok) {
       throw new CliError(String(started.info.error ?? "启动保活 daemon 失败"), {
         errType: "daemon",
-        hint: "请确认浏览器已开启远程调试，并在弹出确认框时点击「允许」",
-        nextCommand: "feishu init",
+        hint: "请确认浏览器已开启远程调试并在弹窗点「允许」；或改用 feishu login 永久免弹窗",
+        nextCommand: "feishu login",
       });
     }
     daemonInfo = started.info;
@@ -120,7 +246,6 @@ async function cmdInit(opts: {
   }
 
   const api = await FeishuAPI.create({ host: opts.host, direct: opts.direct });
-  // 若刚刚重启/拉起了 daemon，刷新一次最新 Cookie 写入缓存，保证 30 分钟热态就绪
   if (daemonStartedNow) {
     await api.refreshCookies();
   }
@@ -128,6 +253,7 @@ async function cmdInit(opts: {
 
   return {
     ready: true,
+    mode: "chrome_attach",
     version: VERSION,
     browser: detected?.browser ?? "(cached)",
     host: api.host,
@@ -138,11 +264,7 @@ async function cmdInit(opts: {
     },
     daemon: daemonInfo,
     cookie_cache: COOKIE_CACHE,
-    next_commands: [
-      "feishu base list --raw",
-      "feishu api tree",
-      "feishu help",
-    ],
+    next_commands: ["feishu base list --raw", "feishu api tree", "feishu help"],
   };
 }
 
@@ -191,10 +313,22 @@ export async function runCli(
       return 0;
     }
 
-    if (cmd === "init" || cmd === "login" || cmd === "setup") {
+    if (cmd === "login") {
+      const timeout = typeof flags.timeout === "number" ? flags.timeout : 180;
+      const refresh = Boolean(flags.refresh);
+      const logout = Boolean(flags.logout);
+      emitOk(await cmdLogin({ host, timeout, refresh, logout }), {
+        compact,
+        write: opts.write,
+      });
+      return 0;
+    }
+
+    if (cmd === "init" || cmd === "setup") {
       const timeout = typeof flags.timeout === "number" ? flags.timeout : 45;
+      const attach = Boolean(flags.attach);
       const skipDaemon = Boolean(flags["skip-daemon"]);
-      emitOk(await cmdInit({ host, direct, timeout, skipDaemon }), {
+      emitOk(await cmdInit({ host, direct, attach, timeout, skipDaemon }), {
         compact,
         write: opts.write,
       });

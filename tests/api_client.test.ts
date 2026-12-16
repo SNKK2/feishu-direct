@@ -111,6 +111,78 @@ describe("FeishuAPI 核心逻辑与回归测试（Mock Fetch）", () => {
     expect(userCalls).toBe(2);
   });
 
+  test("生产模式遇 403 CSRF 失效优先走纯 HTTP /accounts/csrf 吸收 Set-Cookie 续签，零浏览器调用", async () => {
+    const dir = makeTempDir();
+    const cacheFile = path.join(dir, "cookies.json");
+    // 写入一个 2 小时前（超过 30 分钟）的本地持久缓存，验证 FeishuAPI.create() 直接复用而不触发 CDP
+    fs.writeFileSync(
+      cacheFile,
+      JSON.stringify({
+        ts: Date.now() / 1000 - 7200,
+        host: "demo.feishu.cn",
+        cookies: { _csrf_token: "old_csrf", "demo.feishu.cn|session": "sess_alive" },
+      }),
+      { mode: 0o600 },
+    );
+
+    const hitUrls: string[] = [];
+    const mockFetch: FetchLike = async (input, init) => {
+      const url = String(input);
+      hitUrls.push(url);
+      const headers = (init?.headers ?? {}) as Record<string, string>;
+      if (url.includes("/accounts/csrf")) {
+        return jsonResp(
+          { code: 0, message: "ok" },
+          200,
+          { "Set-Cookie": "_csrf_token=rotated_csrf_888; Domain=.feishu.cn; Path=/" },
+        );
+      }
+      if (url.includes("/space/api/user/")) {
+        if (headers["X-CSRFToken"] === "old_csrf") {
+          return jsonResp({ code: 403, msg: "csrf token error" }, 403);
+        }
+        return jsonResp({ code: 0, data: { id: "u_http_ok", name: "续签成功" } });
+      }
+      return jsonResp({ code: 0, data: {} });
+    };
+
+    const api = await FeishuAPI.create({ cachePath: cacheFile, fetchImpl: mockFetch });
+    const u = await api.whoami();
+    expect(u.id).toBe("u_http_ok");
+    expect(hitUrls.some((u) => u.includes("/accounts/csrf"))).toBe(true);
+    // 验证新 CSRF 已回写磁盘缓存
+    expect(loadCookieCache("demo.feishu.cn", cacheFile)?.cookies._csrf_token).toBe("rotated_csrf_888");
+  });
+
+  test("遇飞书 code=5（please log in again）会话失效自动触发 cookieLoader 刷新重试", async () => {
+    let refreshed = 0;
+    const mockFetch: FetchLike = async (_input, init) => {
+      const headers = (init?.headers ?? {}) as Record<string, string>;
+      if (headers.Cookie?.includes("dead_sess")) {
+        return jsonResp({ code: 5, msg: "Something went wrong, please log in again.", data: {} });
+      }
+      return jsonResp({ code: 0, data: { id: "u_recovered", name: "恢复成功" } });
+    };
+
+    const api = await FeishuAPI.create({
+      host: "demo.feishu.cn",
+      fetchImpl: mockFetch,
+      cookieLoader: async (force) => {
+        if (force) refreshed++;
+        return {
+          host: "demo.feishu.cn",
+          cookies: {
+            _csrf_token: "tok",
+            "demo.feishu.cn|session": force ? "live_sess" : "dead_sess",
+          },
+        };
+      },
+    });
+    const u = await api.whoami();
+    expect(u.id).toBe("u_recovered");
+    expect(refreshed).toBe(1);
+  });
+
   test("setBlockStyle 发送合法 delta=0 且带多行 |N 标记的 changeset", async () => {
     const capturedChanges: any[] = [];
     const mockFetch: FetchLike = async (input, init) => {

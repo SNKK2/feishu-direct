@@ -1,6 +1,6 @@
-# feishu-direct（v1.3.0 · TypeScript + Bun · 零外部运行时依赖）
+# feishu-direct（v1.4.0 · TypeScript + Bun · 零外部运行时依赖）
 
-免 AppID 直连本机浏览器飞书会话的轻量级命令行工具（纯 HTTP 云文档块级读写 + 多维表格 CRUD + 评论读写/点赞 + 全 JSON 契约 + 离线自省），安装后命令为 `feishu`，**零开放平台 AppID / 审核配置，零第三方运行时依赖**。
+免 AppID 直连飞书的轻量级命令行工具（纯 HTTP 云文档块级读写 + 多维表格 CRUD + 评论读写/点赞 + 全 JSON 契约 + 离线自省），安装后命令为 `feishu`，**零开放平台 AppID / 审核配置，零第三方运行时依赖，扫码一次永久零调试弹窗**。
 
 ## 定位与使用边界（请先读）
 
@@ -12,12 +12,13 @@
 
 ## 架构职责
 
-- **纯 HTTP 业务层（[src/api_client.ts](src/api_client.ts)、[src/bitable.ts](src/bitable.ts)、[src/doc_import.ts](src/doc_import.ts)、[src/rich_text.ts](src/rich_text.ts)）**：全部云空间查询、云文档块级读写、原生 Markdown 导入/替换、评论读写/回复/点赞、多维表格读写/CSV 与 JSON 批量导入导出、文档体检、媒体无损下载与上传均走飞书内部 HTTP 接口，不渲染浏览器 UI。
-- **极简 CDP 底座（[src/daemon.ts](src/daemon.ts)、[src/cdp_client.ts](src/cdp_client.ts)、[src/shot.ts](src/shot.ts)）**：仅负责从 Chrome 静默读取/刷新 `httpOnly` 登录态 Cookie（`Storage.getCookies`）与 `feishu doc shot` 页面渲染视觉截图验收。
+- **纯 HTTP 业务层（[src/api_client.ts](src/api_client.ts)、[src/bitable.ts](src/bitable.ts)、[src/doc_import.ts](src/doc_import.ts)、[src/rich_text.ts](src/rich_text.ts)）**：全部云空间查询、云文档块级读写、原生 Markdown 导入/替换、评论读写/回复/点赞、多维表格读写/CSV 与 JSON 批量导入导出、文档体检、媒体无损下载与上传均走飞书内部 HTTP 接口；遇 CSRF 轮转优先纯 HTTP 自动续签（`POST /accounts/csrf`），不启动任何浏览器。
+- **零弹窗隔离浏览器层（[src/chrome_profile.ts](src/chrome_profile.ts)、[src/shot.ts](src/shot.ts)）**：通过独立 `--user-data-dir=~/.feishu-cli/chrome-profile` 彻底避开 Chrome 136+「允许远程调试」确认弹窗；仅首次扫码登录与无头静默续签/截图时短暂调用，不触碰主浏览器任何 Cookie。
+- **可选主浏览器附着底座（[src/daemon.ts](src/daemon.ts)、[src/cdp_client.ts](src/cdp_client.ts)）**：兼容需要附着主浏览器 `chrome://inspect/#remote-debugging` 的传统用法（`feishu init --attach`）。
 
-## 30 秒上手（新用户 3 步跑通）
+## 30 秒上手（仅需 2 步，彻底免调试弹窗）
 
-- **前置要求**：本机已登录飞书的 Chromium 系浏览器（支持 **Chrome / Chrome Canary / Edge / Brave / Arc**，跨 macOS / Linux / Windows 自动探测）；首次编译安装需 [Bun](https://bun.sh/) >= 1.2（编译成单文件后运行不再依赖仓库路径）。
+- **前置要求**：本机已安装任意 Chromium 系浏览器（**Chrome / Edge / Brave / Chromium**，跨 macOS / Linux / Windows 自动查找）；首次构建需 [Bun](https://bun.sh/) >= 1.2（编译成单文件二进制后不再依赖仓库路径）。
 
 ### 第 1 步：一键安装
 
@@ -32,31 +33,29 @@ cd feishu-direct
 # ./install.sh --mode link  # 或开发态软链接安装
 ```
 
-### 第 2 步：在浏览器开启远程调试（仅需一次）
-
-1. 在 Chrome / Edge / Brave 地址栏打开：`chrome://inspect/#remote-debugging`，勾选启用远程调试。
-2. 在同一浏览器登录飞书（打开任意一篇飞书云文档或多维表）。
-
-### 第 3 步：一键初始化并开始使用
+### 第 2 步：独立扫码登录一次（此后永久免弹窗）
 
 ```bash
-# 自动探测浏览器 → 拉起单连接保活 daemon（浏览器弹框点一次「允许」）→ 验证身份与租户域名
-feishu init
+# 弹出干净隔离的浏览器窗口，用飞书扫码登录一次即自动保存登录态并关闭窗口
+feishu login
 
-# 验证就绪后，即可畅通使用全部纯 HTTP 命令
-feishu base list --raw
+# 登录完成后，日常所有命令均走纯 HTTP（无需开浏览器、无需开 chrome://inspect、无需常驻 daemon）
 feishu api whoami
+feishu base list --raw
 feishu help
 ```
 
-> 遇到环境问题可随时运行 `feishu status` 体检；若使用非默认浏览器 Profile，可通过环境变量 `FEISHU_CHROME_PORT_FILE` 显式指定 `DevToolsActivePort` 路径。
+> - **彻底零弹窗**：不需要在主 Chrome 开启 `chrome://inspect/#remote-debugging`，也不用反复点击「允许远程调试」。
+> - **静默无头续签与截图**：数周后若会话需要刷新，执行 `feishu login --refresh` 或直接运行命令都会以无头模式静默续签；`feishu doc shot` 同样无头零弹窗截图；切换账号运行 `feishu login --logout` 再 `feishu login`。
+> - **附着主浏览器模式（可选）**：如不想单独扫码、希望继续复用主 Chrome 已登录标签页，开启 `chrome://inspect/#remote-debugging` 后执行 `feishu init --attach` 即可。
 
 ## 常用命令速查
 
 ```bash
-# 1. 初始化、环境体检与离线自省（查看 4 大域 daemon / api / doc / base 与精确参数 Schema）
-feishu init                         # 一键初始化与登录态验证（别名 feishu login / setup）
-feishu status                       # 体检浏览器远程调试、daemon 与 Cookie 缓存
+# 1. 登录、初始化、环境体检与离线自省（查看 4 大域 daemon / api / doc / base 与精确参数 Schema）
+feishu login                        # 隔离 Profile 扫码登录一次，此后永久零弹窗（支持 --refresh / --logout）
+feishu init [--attach]              # 智能一键初始化（默认走免弹窗路线；--attach 附着主浏览器）
+feishu status                       # 体检隔离 Profile、Cookie 缓存、主浏览器调试与 daemon 状态
 feishu daemon start | status | stop | restart
 feishu help
 feishu help doc
@@ -128,10 +127,13 @@ feishu base rm            <base_url>
 feishu doc shot "https://xxx.feishu.cn/docx/TOKEN" --out ./preview.png [--scroll -1]
 ```
 
-## 租户域名与 Cookie 机制
+## 租户域名与 Cookie 续期机制
 
-- **租户域名优先级**：`--host <tenant.feishu.cn>` > 环境变量 `FEISHU_HOST` > 本地缓存中的 `host` > 从 Chrome 已打开标签页自动探测。
-- **Cookie 缓存**：默认复用本机 `feishu daemon` 从 CDP `Storage.getCookies` 获取，按 `0o600` 权限原子写入 `~/.feishu-cli/cookies.json`（30 分钟 TTL；遇 401/403/CSRF 失效自动刷新并重试一次）。
+- **租户域名优先级**：`--host <tenant.feishu.cn>` > 环境变量 `FEISHU_HOST` > 本地缓存中的 `host` > 浏览器标签页 / Cookie 自动探测。
+- **三级免弹窗续期链路**：
+  1. **本地持久化直连**：按 `0o600` 缓存在 `~/.feishu-cli/cookies.json`，有缓存即直接纯 HTTP 发请求（不再满 30 分钟强连 Chrome）。
+  2. **纯 HTTP CSRF 续签**：遇 `403 / csrf token error` 先纯 HTTP 调用 `POST /accounts/csrf` 吸收新 `Set-Cookie` 并重试，不启动浏览器。
+  3. **隔离 Profile 无头续签**：数周后若 `session` 真正过期，自动以 `--headless=new` 静默调起 `~/.feishu-cli/chrome-profile` 刷新 Cookie（零窗口、零弹窗）；未建隔离 Profile 时才回退主浏览器 CDP。
 
 ## 开发、构建与测试
 

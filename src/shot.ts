@@ -3,6 +3,7 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { withCdp, type CdpClient } from "./cdp_client.ts";
+import { hasIsolatedProfile, withIsolatedChrome } from "./chrome_profile.ts";
 import { CliError } from "./output.ts";
 
 interface DocReadyInfo {
@@ -33,13 +34,13 @@ async function waitDocReady(cdp: CdpClient, sid: string, timeoutSec = 25): Promi
   });
 }
 
-/** 截取飞书云文档真实渲染页面 PNG 快照（scroll < 0 表示滚动至文末）。 */
+/** 截取飞书云文档真实渲染页面 PNG 快照（优先无头隔离 Profile 零弹窗截图，否则回退主浏览器 CDP）。 */
 export async function shotDoc(
   url: string,
   outPath: string,
   opts: { scroll?: number; direct?: boolean } = {},
 ): Promise<Record<string, unknown>> {
-  return withCdp({ direct: opts.direct }, async (cdp) => {
+  const captureWith = async (cdp: CdpClient): Promise<Record<string, unknown>> => {
     const tid = String(
       ((await cdp.send("Target.createTarget", { url })).result as { targetId: string }).targetId,
     );
@@ -92,5 +93,11 @@ export async function shotDoc(
     } finally {
       await cdp.send("Target.closeTarget", { targetId: tid }).catch(() => {});
     }
-  });
+  };
+
+  // 已通过 feishu login 初始化隔离 Profile 且未显式指定 --direct 时，走无头零弹窗截图
+  if (!opts.direct && hasIsolatedProfile()) {
+    return withIsolatedChrome({ headless: true, windowSize: "1440,900" }, (cdp) => captureWith(cdp));
+  }
+  return withCdp({ direct: opts.direct }, captureWith);
 }

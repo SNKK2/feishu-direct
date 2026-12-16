@@ -50,8 +50,8 @@ describe("参数解析器与自省注册表", () => {
 
   test("命令别名可解析回规范命令且全部 4 大精炼域均在 registry 登记", () => {
     expect(DOMAINS.map((d) => d.domain)).toEqual(["daemon", "api", "doc", "base"]);
+    expect(resolveCommandKey("login")).toBe("login");
     expect(resolveCommandKey("init")).toBe("init");
-    expect(resolveCommandKey("login")).toBe("init");
     expect(resolveCommandKey("setup")).toBe("init");
     expect(resolveCommandKey("doc set")).toBe("doc write");
     expect(resolveCommandKey("doc img")).toBe("doc image");
@@ -105,12 +105,18 @@ describe("参数解析器与自省注册表", () => {
     expect(recParsed.flags.format).toBe("csv");
     expect(recParsed.flags["raw-values"]).toBe(true);
 
-    // 校验 init / login 别名与标志解析
-    const initParsed = parseArgv(["login", "--timeout", "60", "--skip-daemon", "--host", "demo.feishu.cn"]);
+    // 校验 login 与 init --attach 标志解析
+    const loginParsed = parseArgv(["login", "--timeout", "120", "--refresh", "--host", "demo.feishu.cn"]);
+    expect(loginParsed.commandKey).toBe("login");
+    expect(loginParsed.flags.timeout).toBe(120);
+    expect(loginParsed.flags.refresh).toBe(true);
+    expect(loginParsed.flags.host).toBe("demo.feishu.cn");
+
+    const initParsed = parseArgv(["setup", "--attach", "--timeout", "60", "--skip-daemon"]);
     expect(initParsed.commandKey).toBe("init");
+    expect(initParsed.flags.attach).toBe(true);
     expect(initParsed.flags.timeout).toBe(60);
     expect(initParsed.flags["skip-daemon"]).toBe(true);
-    expect(initParsed.flags.host).toBe("demo.feishu.cn");
   });
 
   test("CLI 离线自省与错误契约（退出码 + 标准 JSON）", async () => {

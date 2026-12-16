@@ -4,6 +4,12 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { CdpClient } from "../src/cdp_client.ts";
 import {
+  candidateChromeBinaries,
+  findChromeBinary,
+  hasIsolatedProfile,
+  inferTenantHostFromCookieMap,
+} from "../src/chrome_profile.ts";
+import {
   CdpDaemonServer,
   candidatePortFiles,
   detectChromeDebug,
@@ -229,5 +235,35 @@ describe("CDP Daemon 与 CdpClient 端到端链路", () => {
     expect(detected?.wsUrl).toBe("ws://127.0.0.1:9333/devtools/browser/new-id");
     expect(discoverChromeWs(oldFile)).toBe("ws://127.0.0.1:9222/devtools/browser/old-id");
     expect(() => discoverChromeWs(badFile)).toThrow("DevToolsActivePort");
+  });
+
+  test("隔离 Profile 浏览器可执行文件探测、Profile 识别与租户域名推断", () => {
+    const macBins = candidateChromeBinaries("darwin", {});
+    expect(macBins[0]?.browser).toBe("Google Chrome");
+    expect(macBins.map((b) => b.browser)).toContain("Microsoft Edge");
+
+    const customBins = candidateChromeBinaries("linux", { FEISHU_CHROME_BIN: "/opt/my-chrome" });
+    expect(customBins[0]).toEqual({ browser: "Custom (FEISHU_CHROME_BIN)", path: "/opt/my-chrome" });
+
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "feishu-iso-unit-"));
+    cleanups.push(() => fs.rmSync(dir, { recursive: true, force: true }));
+    expect(hasIsolatedProfile(dir)).toBe(false);
+    fs.mkdirSync(path.join(dir, "Default"));
+    expect(hasIsolatedProfile(dir)).toBe(true);
+
+    const fakeBin = path.join(dir, "chrome");
+    fs.writeFileSync(fakeBin, "");
+    expect(findChromeBinary([{ browser: "Fake", path: fakeBin }])).toEqual({
+      browser: "Fake",
+      path: fakeBin,
+    });
+
+    expect(
+      inferTenantHostFromCookieMap({
+        "oa.feishu.cn|x": "1",
+        "login.feishu.cn|y": "2",
+        "acme.feishu.cn|session": "abc",
+      }),
+    ).toBe("acme.feishu.cn");
   });
 });
